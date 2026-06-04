@@ -129,6 +129,7 @@ opentelemetry-proto = { version = "0.32", features = ["gen-tonic", "logs"] }
 opentelemetry_sdk = { version = "0.32", features = ["rt-tokio", "logs"] }
 parking_lot = "0.12"
 percent-encoding = "2.3"
+phonenumber = "0.3"
 pin-project-lite = "0.2"
 pingora-pool = "0.8"
 ppp = "2.3"

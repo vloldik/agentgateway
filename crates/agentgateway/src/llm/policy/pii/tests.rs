@@ -4,6 +4,57 @@ use crate::llm::policy::pii::recognizer::Recognizer;
 use crate::llm::policy::pii::url_recognizer::UrlRecognizer;
 use crate::llm::policy::pii::{recognizer_result, *};
 
+/// The set of regions the legacy `phonenumber`-based recognizer was hard-coded
+/// to probe. Kept here so the comparison tests below mirror the old behaviour
+/// exactly.
+const LEGACY_REGIONS: &[&str] = &["US", "GB", "DE", "IL", "IN", "CA", "BR"];
+
+/// A faithful reimplementation of the *previous* `phonenumber`-crate based
+/// recognizer (candidate regex + manual loop over a fixed region list + an
+/// `is_valid` gate). It exists only so the tests can prove that the new
+/// `rlibphonenumber` matcher is at least as capable as the code it replaces.
+fn legacy_phonenumber_recognize(text: &str) -> Vec<String> {
+	use once_cell::sync::Lazy;
+	use phonenumber::{country, parse};
+	use regex::Regex;
+
+	static CANDIDATE_RE: Lazy<Regex> =
+		Lazy::new(|| Regex::new(r"(?i)(^|[^0-9])([+()]?[0-9][0-9\s().\-]{6,30})").unwrap());
+
+	fn to_country(code: &str) -> Option<country::Id> {
+		match code {
+			"US" => Some(country::US),
+			"CA" => Some(country::CA),
+			"GB" => Some(country::GB),
+			"DE" => Some(country::DE),
+			"IL" => Some(country::IL),
+			"IN" => Some(country::IN),
+			"BR" => Some(country::BR),
+			_ => None,
+		}
+	}
+
+	let mut out = Vec::new();
+	for caps in CANDIDATE_RE.captures_iter(text) {
+		let m = caps.get(2).unwrap();
+		let candidate = m.as_str();
+		for &region in LEGACY_REGIONS {
+			let Some(country) = to_country(region) else {
+				continue;
+			};
+			if let Ok(num) = parse(Some(country), candidate) {
+				if num.is_valid() {
+					out.push(digits_only(candidate));
+					break;
+				}
+			}
+		}
+	}
+	out.sort();
+	out.dedup();
+	out
+}
+
 fn digits_only(s: &str) -> String {
 	s.chars().filter(|c| c.is_ascii_digit()).collect()
 }
@@ -15,8 +66,64 @@ fn normalized_matches(results: &[recognizer_result::RecognizerResult]) -> Vec<St
 	v
 }
 
+/// On the regions the legacy recognizer supported, the new `rlibphonenumber`
+/// matcher (restricted to the same region subset and the same strictness) must
+/// find a *superset* of what the old `phonenumber` loop found: migrating must
+/// never regress recall on the previously supported countries.
+#[test]
+fn test_phone_parity_with_legacy_on_shared_regions() {
+	use rlibphonenumber::Region;
+	use rlibphonenumber::phonenumber_matcher::Leniency;
+
+	let text = "US office (650) 253-0000, UK line 020 7183 8750, DE +49 30 901820, \
+		and reach support at +1-650-253-0001.";
+
+	let legacy = legacy_phonenumber_recognize(text);
+
+	let recognizer = PhoneRecognizer::new()
+		.with_regions([Region::US, Region::GB, Region::DE, Region::IL, Region::IN, Region::CA, Region::BR])
+		.with_leniency(Leniency::Valid);
+	let new = normalized_matches(&recognizer.recognize(text));
+
+	for found in &legacy {
+		assert!(
+			new.contains(found),
+			"rlibphonenumber missed a number the legacy phonenumber loop found: {found}\n\
+			 legacy={legacy:?}\n new={new:?}"
+		);
+	}
+}
+
+/// The whole point of the migration: the legacy recognizer could only detect
+/// national-format numbers from its 7 hard-coded countries, while the new
+/// auto-region matcher detects numbers from *any* supported region. Here a
+/// French national-format number is invisible to the legacy loop but found by
+/// the new recognizer.
+#[test]
+fn test_phone_detects_regions_legacy_misses() {
+	use rlibphonenumber::phonenumber_matcher::Leniency;
+
+	// French number written in national format (no +33). FR is not in the
+	// legacy region list, so the old loop cannot validate it.
+	let text = "Notre bureau de Paris : 01 70 18 99 00.";
+
+	let legacy = legacy_phonenumber_recognize(text);
+	assert!(
+		legacy.is_empty(),
+		"legacy loop unexpectedly matched a non-listed-region number: {legacy:?}"
+	);
+
+	let recognizer = PhoneRecognizer::new().with_leniency(Leniency::Valid);
+	let new = normalized_matches(&recognizer.recognize(text));
+	assert!(
+		new.contains(&"0170189900".to_string()),
+		"auto-region matcher should detect the French national number, got {new:?}"
+	);
+}
+
 /// International-format numbers (with a `+` country code) are detected
-/// regardless of the configured default regions.
+/// regardless of the configured default regions, including countries far
+/// outside the legacy list.
 #[test]
 fn test_phone_detects_international_numbers_any_country() {
 	let text = "JP: +81 3-3224-9999, AU: +61 2 9374 4000, BR: +55 11 2575 8888.";
